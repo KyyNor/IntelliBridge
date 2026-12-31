@@ -42,6 +42,7 @@ ib-sync list</code></pre>
     </tbody>
   </table>
   <aside><strong>覆盖带 WHERE 时也会清空整表。</strong> 追加遇到结构变化也会丢弃条件外数据。合法零行仍执行对应清理操作。追加要求非空 WHERE。</aside>
+  <p>结构一致的 InnoDB 表如果存在自引用 <code>ON DELETE CASCADE</code> 或 <code>ON DELETE SET NULL</code>，追加会在删除前拒绝，因为外键动作可能改动条件外的子行。</p>
   <p>写入前会验证流结束边界、成功尾部、压缩文件摘要、Zstd 完整性、TSV 行数及列映射。结构一致且为 InnoDB 时，追加在同一个事务内删除和加载，导入行数不符或出现告警就回滚。日志记录执行步骤和失败原因。TRUNCATE、DROP 或非事务引擎的 DELETE 执行后发生失败时，按日志确认执行到哪一步，再重新提交同步。下次启动后台执行器会标记异常中断的运行任务并清理遗留临时文件。</p>
 
   <h2 id="setup">权限与配置</h2>

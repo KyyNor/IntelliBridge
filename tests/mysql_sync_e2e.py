@@ -580,6 +580,71 @@ def verify_large(cli, source, target, server, url):
           " live SSCursor disconnect released the source connection", flush=True)
 
 
+def verify_p1_regressions(cli, source, target):
+    query(target, f"CREATE DATABASE {SCHEMA} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+    zero = f"{SCHEMA}.zero_seq"
+    for conn in (source, target):
+        query(conn, f"CREATE TABLE {zero} (id INT AUTO_INCREMENT PRIMARY KEY, bucket INT NOT NULL) ENGINE=InnoDB")
+        query(conn, "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'")
+    query(source, f"INSERT INTO {zero} VALUES (0,7),(9,8)")
+    query(target, "SET GLOBAL log_output='TABLE'")
+    query(target, "SET GLOBAL general_log=ON")
+    try:
+        for mode, args, expected in (
+            ("overwrite", (), ((0, 7), (9, 8))),
+            ("append", ("--where", "id = 0", "--append"), ((0, 7), (19, 8))),
+        ):
+            query(target, f"TRUNCATE TABLE {zero}")
+            query(target, f"INSERT INTO {zero} VALUES (0,4),(19,8)")
+            log = cli.wait(cli.submit("zero_seq", *args))
+            assert "warnings=0" in log and query(target, f"SELECT * FROM {zero} ORDER BY id") == expected
+            thread_id, event_time = query(target, "SELECT thread_id,event_time FROM mysql.general_log "
+                                          "WHERE argument LIKE 'LOAD DATA LOCAL%zero_seq%' "
+                                          "ORDER BY event_time DESC LIMIT 1")[0]
+            before = query(target, "SELECT CAST(argument AS CHAR) FROM mysql.general_log WHERE thread_id=%s "
+                           "AND command_type='Execute' AND event_time<%s AND argument LIKE 'SET SESSION sql_mode%%' "
+                           "ORDER BY event_time DESC LIMIT 1", (thread_id, event_time))
+            after = query(target, "SELECT CAST(argument AS CHAR) FROM mysql.general_log WHERE thread_id=%s AND event_time>%s "
+                          "AND ((command_type='Execute' AND argument LIKE 'SET SESSION sql_mode%%') "
+                          "OR argument='SHOW COUNT(*) WARNINGS') ORDER BY event_time", (thread_id, event_time))
+            assert before and "NO_AUTO_VALUE_ON_ZERO" in before[0][0], before
+            assert after == (("SHOW COUNT(*) WARNINGS",),
+                             ("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'",)), after
+            print(f"{mode} preserved id=0, LOAD warnings=0, original SQL mode restored on the same connection",
+                  flush=True)
+    finally:
+        query(target, "SET GLOBAL general_log=OFF")
+
+    for table, action in (("tree_cascade", "CASCADE"), ("tree_null", "SET NULL"), ("tree_restrict", "RESTRICT")):
+        qualified = f"{SCHEMA}.{table}"
+        for conn in (source, target):
+            query(conn, f"CREATE TABLE {qualified} (id INT PRIMARY KEY, parent INT, "
+                  f"CONSTRAINT fk_{table} FOREIGN KEY(parent) REFERENCES {table}(id) ON DELETE {action}) ENGINE=InnoDB")
+            query(conn, f"INSERT INTO {qualified} VALUES (1,NULL),(2,1)")
+        snapshot = f"SELECT id,parent FROM {qualified} ORDER BY id"
+        before = query(target, snapshot)
+        log = cli.wait(cli.submit(table, "--where", "id=1", "--append"), "failed")
+        assert query(target, snapshot) == before
+        if action == "RESTRICT":
+            assert "MySQL error 1451" in log and "rolled back" in log, log
+            log = cli.wait(cli.submit(table, "--where", "id=2", "--append"))
+            assert "warnings=0" in log and "append transaction committed" in log
+            assert query(target, snapshot) == before
+        else:
+            assert "append refused" in log and "outside WHERE" in log, log
+            assert "DELETE matching" not in log and "LOAD DATA" not in log, log
+        print(f"self-reference ON DELETE {action}: parent append protected both rows", flush=True)
+    cli.wait(cli.submit("warnings"))
+    query(source, f"INSERT INTO {SCHEMA}.warnings VALUES (3,1,'source')")
+    query(target, f"INSERT INTO {SCHEMA}.warnings VALUES (3,2,'outside')")
+    snapshot = f"SELECT * FROM {SCHEMA}.warnings ORDER BY id"
+    before = query(target, snapshot)
+    log = cli.wait(cli.submit("warnings", "--where", "bucket=1", "--append"), "failed")
+    assert "warnings=1" in log and "rolled back" in log and query(target, snapshot) == before, log
+    print("ordinary InnoDB append still rolled back a LOAD warning without changing rows", flush=True)
+    cli.idle()
+
+
 def run(args, path):
     source_port, http_port, short_port = port(), port(), port()
     url = f"http://127.0.0.1:{http_port}"
@@ -598,6 +663,10 @@ def run(args, path):
                 return False
 
         eventually(lambda: http_ready(url))
+        if args.p1_regressions:
+            cli = CLI(args.cli, path / "home", url, dst_sock)
+            verify_p1_regressions(cli, source, target)
+            return
         verify_init(args.cli, path / "init-home")
         cli = CLI(args.cli, path / "home", url, dst_sock)
         verify_rest(url)
@@ -636,6 +705,7 @@ if __name__ == "__main__":
         parser.add_argument("--mysqld", default="mysqld")
         parser.add_argument("--large", action="store_true")
         parser.add_argument("--ssh", action="store_true", help="test isolated loopback OpenSSH session teardown")
+        parser.add_argument("--p1-regressions", action="store_true", help="run only auto-increment and self-FK regressions")
         args = parser.parse_args()
         directory = Path(tempfile.mkdtemp(prefix="ib-sync-e2e-", dir="/tmp")).resolve()
         print(f"Evidence directory {directory}", flush=True)

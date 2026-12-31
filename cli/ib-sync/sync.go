@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 )
 
 type targetPlan struct {
+	foldNames     bool
 	schemaMissing bool
 	tableMissing  bool
 	differences   []string
@@ -51,6 +54,7 @@ func targetDB(cfg settings) (*sql.DB, error) {
 		"time_zone":             "'+00:00'",
 		"sql_mode":              "'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'",
 		"sql_quote_show_create": "1",
+		"foreign_key_checks":    "1",
 	}
 	if cfg.MySQLTLS {
 		driver.TLSConfig = "true"
@@ -72,6 +76,7 @@ func planTarget(ctx context.Context, conn *sql.Conn, dbDDL, tableSQL, schema, ta
 	if err := conn.QueryRowContext(ctx, "SELECT VERSION(), @@lower_case_table_names").Scan(&version, &folded); err != nil {
 		return plan, targetError("read target capabilities", err)
 	}
+	plan.foldNames = folded != 0
 	compatible, err := tableDDL(tableSQL, version, table, false)
 	if err != nil || len(differences(def, compatible)) != 0 {
 		return plan, errors.New("target version cannot represent the source table DDL")
@@ -116,7 +121,9 @@ type mysqlSession interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func loadData(ctx context.Context, session mysqlSession, qualified string, a artifact, logger *log.Logger) error {
+var errRestoreSQLMode = errors.New("could not restore target session SQL mode")
+
+func loadData(ctx context.Context, session mysqlSession, qualified string, a artifact, logger *log.Logger) (loadErr error) {
 	decoder, err := a.decoder()
 	if err != nil {
 		return errors.New("cannot reopen verified artifact")
@@ -149,6 +156,28 @@ func loadData(ctx context.Context, session mysqlSession, qualified string, a art
 	if len(assignments) != 0 {
 		query += " SET " + strings.Join(assignments, ", ")
 	}
+	const preserveZero = "NO_AUTO_VALUE_ON_ZERO"
+	var originalMode string
+	if err := session.QueryRowContext(ctx, "SELECT @@SESSION.sql_mode").Scan(&originalMode); err != nil {
+		return targetError("read target session SQL mode", err)
+	}
+	modes := strings.Split(originalMode, ",")
+	if !slices.Contains(modes, preserveZero) {
+		if originalMode == "" {
+			modes = nil
+		}
+		defer func() {
+			restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := session.ExecContext(restoreCtx, "SET SESSION sql_mode = ?", originalMode); err != nil {
+				loadErr = errors.Join(loadErr, errRestoreSQLMode)
+			}
+		}()
+		if _, err := session.ExecContext(ctx, "SET SESSION sql_mode = ?",
+			strings.Join(append(modes, preserveZero), ",")); err != nil {
+			return targetError("enable preservation of zero AUTO_INCREMENT values", err)
+		}
+	}
 	result, err := session.ExecContext(ctx, query)
 	if err != nil {
 		return targetError("LOAD DATA", err)
@@ -172,6 +201,43 @@ func randBytes() [16]byte {
 	var b [16]byte
 	rand.Read(b[:])
 	return b
+}
+
+func checkAppendDelete(ctx context.Context, tx *sql.Tx, qualified, schema, table string, foldNames bool,
+	source tableDefinition) error {
+	// Hold a metadata lock through DELETE and LOAD so an ALTER cannot add a
+	// self-referencing delete action after the check.
+	rows, err := tx.QueryContext(ctx, "SELECT 1 FROM "+qualified+" LIMIT 0")
+	if err != nil {
+		return targetError("lock target table definition for append", err)
+	}
+	if err := rows.Close(); err != nil {
+		return targetError("lock target table definition for append", err)
+	}
+	var name, ddl string
+	if err := tx.QueryRowContext(ctx, "SHOW CREATE TABLE "+qualified).Scan(&name, &ddl); err != nil {
+		return targetError("check target self-referencing foreign keys", err)
+	}
+	target, err := tableDDL(ddl, parseAllVersions, table, foldNames)
+	if err != nil || len(differences(source, target)) != 0 {
+		return errors.New("append refused: target definition changed or could not be verified")
+	}
+	sameName := func(a, b string) bool {
+		return a == b || (foldNames && strings.EqualFold(a, b))
+	}
+	for _, constraint := range target.table.TableSpec.Constraints {
+		fk, ok := constraint.Details.(*sqlparser.ForeignKeyDefinition)
+		if !ok {
+			continue
+		}
+		ref := fk.ReferenceDefinition
+		if (ref.OnDelete == sqlparser.Cascade || ref.OnDelete == sqlparser.SetNull) &&
+			sameName(ref.ReferencedTable.Name.String(), table) &&
+			(ref.ReferencedTable.Qualifier.IsEmpty() || sameName(ref.ReferencedTable.Qualifier.String(), schema)) {
+			return errors.New("append refused: a self-referencing ON DELETE CASCADE or SET NULL can change rows outside WHERE")
+		}
+	}
+	return nil
 }
 
 func writeTarget(ctx context.Context, conn *sql.Conn, job task, plan targetPlan, def tableDefinition,
@@ -233,6 +299,9 @@ func writeTarget(ctx context.Context, conn *sql.Conn, job task, plan targetPlan,
 			logger.Print("append transaction rolled back")
 		}
 	}()
+	if err := checkAppendDelete(ctx, tx, qualified, schema, job.Table, plan.foldNames, def); err != nil {
+		return err
+	}
 	logger.Print("DELETE matching rows in append transaction")
 	result, err := tx.ExecContext(ctx, deleteSQL)
 	if err != nil {
@@ -320,5 +389,9 @@ func synchronize(dir string, job task, source sourceClient, target *sql.DB, dbDD
 		return errors.New("append requires a verified predicate")
 	}
 	logger.Printf("download verified rows=%d compressed_bytes=%d", *a.Rows, a.bytes)
-	return writeTarget(ctx, conn, job, plan, def, schema, tableSQL, predicateSQL, a, logger)
+	err = writeTarget(ctx, conn, job, plan, def, schema, tableSQL, predicateSQL, a, logger)
+	if errors.Is(err, errRestoreSQLMode) {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	return err
 }
