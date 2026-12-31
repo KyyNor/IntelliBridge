@@ -21,7 +21,7 @@
   <h1>ib-sync MySQL 单表同步</h1>
   <p>在能访问目标 MySQL 和 IntelliBridge 的机器上执行。每次提交把一张源表的结构和所选数据同步到固定测试实例。同一个配置目录最多同时执行两条任务，同一真实目标库表按队列顺序执行。</p>
   <nav aria-label="目录">
-    <a href="#quick">使用</a> · <a href="#setup">权限与配置</a> ·
+    <a href="#quick">使用</a> · <a href="#migration">旧目录迁移</a> · <a href="#setup">权限与配置</a> ·
     <a href="#rest">REST 与协议</a> · <a href="#build">构建与验证</a>
   </nav>
 
@@ -31,7 +31,14 @@ ib-sync nodeA_core.customer
 ib-sync nodeA_core.customer --where "dt = '2026-12-30'"
 ib-sync nodeA_core.customer --where "dt = '2026-12-30'" --append
 ib-sync list</code></pre>
-  <p>初始化会询问 IB 地址、Bearer 令牌以及目标 MySQL 的地址、用户和密码。令牌和密码输入时隐藏。配置位于 <code>~/.ib-sync/config.toml</code>，目录权限为 <code>0700</code>，配置和数据库文件为 <code>0600</code>。初始化支持 TCP 与 Unix socket，TCP 默认验证目标 MySQL 的 TLS 证书。</p>
+  <p>初始化会询问 IB 地址、Bearer 令牌以及目标 MySQL 的地址、用户和密码。令牌和密码输入时隐藏。初始化支持 TCP 与 Unix socket，TCP 默认验证目标 MySQL 的 TLS 证书。</p>
+  <p>配置、队列和后台执行器都使用用户主目录下固定的 <code>~/.config/ib-sync/</code>。目录权限为 <code>0700</code>，配置、队列和日志文件为 <code>0600</code>。</p>
+  <pre><code>~/.config/ib-sync/
+  config.toml   连接配置
+  queue.sqlite  任务队列和历史
+  logs/         每项任务的日志，例如 1.log
+  worker.log    后台执行器日志
+  work/         临时下载文件</code></pre>
   <p>提交成功时命令立即输出绝对日志路径。后台进程脱离终端运行，队列清空后退出。<code>list</code> 显示任务 ID、表、模式、状态、排队与起止时间和日志路径。源库真实名称由建库 DDL 提供，例如 <code>nodeA_core.customer</code> 可映射到 <code>core.customer</code>。</p>
   <table>
     <thead><tr><th>目标结构</th><th>overwrite</th><th>append</th></tr></thead>
@@ -44,6 +51,17 @@ ib-sync list</code></pre>
   <aside><strong>覆盖带 WHERE 时也会清空整表。</strong> 追加遇到结构变化也会丢弃条件外数据。合法零行仍执行对应清理操作。追加要求非空 WHERE。</aside>
   <p>结构一致的 InnoDB 表如果存在自引用 <code>ON DELETE CASCADE</code> 或 <code>ON DELETE SET NULL</code>，追加会在删除前拒绝，因为外键动作可能改动条件外的子行。</p>
   <p>写入前会验证流结束边界、成功尾部、压缩文件摘要、Zstd 完整性、TSV 行数及列映射。结构一致且为 InnoDB 时，追加在同一个事务内删除和加载，导入行数不符或出现告警就回滚。日志记录执行步骤和失败原因。TRUNCATE、DROP 或非事务引擎的 DELETE 执行后发生失败时，按日志确认执行到哪一步，再重新提交同步。下次启动后台执行器会标记异常中断的运行任务并清理遗留临时文件。</p>
+
+  <h2 id="migration">从 <code>~/.ib-sync/</code> 迁移</h2>
+  <p>新版保留旧目录原样。如果发现新目录缺少旧目录里已有的配置或队列，<code>init</code>、<code>list</code> 和提交命令会提示先迁移。</p>
+  <ol>
+    <li>暂停提交。用升级前的 <code>ib-sync list</code> 检查旧队列，等 <code>queued</code> 和 <code>running</code> 任务全部结束，再确认旧后台执行器（<code>ib-sync _worker</code>）已经退出。如果执行器已经退出，但旧队列还有未完成任务，先核对旧日志并暂缓迁移。旧版会在下一次正常提交时重启执行器。</li>
+    <li>确认 <code>~/.config/ib-sync/</code> 尚未创建，再执行下方命令。命令会复制旧目录并保留文件权限及旧目录备份。如果目标目录已存在，先核对两边的配置和队列历史，避免覆盖任一边的数据。</li>
+    <li>用新版 <code>ib-sync list</code> 核对任务历史和日志路径。确认后使用新版提交任务。</li>
+  </ol>
+  <pre><code>mkdir -p "$HOME/.config" &amp;&amp;
+  mkdir -m 700 "$HOME/.config/ib-sync" &amp;&amp;
+  cp -pR "$HOME/.ib-sync/." "$HOME/.config/ib-sync/"</code></pre>
 
   <h2 id="setup">权限与配置</h2>
   <p>IB 进程从环境变量 <code>IB_MYSQL_EXPORT_TOKEN</code> 读取令牌，在 <code>config/config.yaml</code> 单独允许导出的数据库标识。设置强随机令牌并通过 HTTPS 转发。为源节点使用只读 MySQL 账号，授予允许导出的表 <code>SELECT</code> 权限。数据导出在只读事务中执行。</p>

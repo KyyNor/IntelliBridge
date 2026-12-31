@@ -198,6 +198,23 @@ func validName(name string, limit int) bool {
 		strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
+func checkLegacyState(home, dir string) error {
+	legacy := filepath.Join(home, ".ib-sync")
+	for _, name := range []string{"config.toml", "queue.sqlite"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if _, err := os.Lstat(filepath.Join(legacy, name)); err == nil {
+			return fmt.Errorf("found %s in ~/.ib-sync; drain the old queue with the previous ib-sync and wait for its worker to exit, then copy the old state to ~/.config/ib-sync (see docs/ib-sync.html)", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 func run(args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 		fmt.Println("ib-sync init | ib-sync list | ib-sync database_id.table [--where SQL] [--append]")
@@ -207,9 +224,14 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	dir, err := filepath.Abs(filepath.Join(home, ".ib-sync"))
+	dir, err := filepath.Abs(filepath.Join(home, ".config", "ib-sync"))
 	if err != nil {
 		return err
+	}
+	if args[0] != "_worker" {
+		if err := checkLegacyState(home, dir); err != nil {
+			return err
+		}
 	}
 	if err := privateDir(dir); err != nil {
 		return err
