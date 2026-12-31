@@ -59,9 +59,11 @@ docker build -f docker/Dockerfile -t intellibridge:latest .
 
 #### 方法一：使用离线 Dockerfile
 
+使用 `--network=none --build-arg OFFLINE_ONLY=1` 可验证真正断网构建。需携带同架构的基础镜像、解压后的 Node.js、npm 缓存和 Python wheel，准备步骤见 [ib-sync 构建与验证](../docs/ib-sync.html#build)。
+
 ```bash
 # 1. 下载 Python 离线包（在有外网的机器上）
-./download-wheels.sh
+bash docker/download-wheels.sh
 
 # 2. 打包所有部署文件
 tar -czf intellibridge-offline.tar.gz \

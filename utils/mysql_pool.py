@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from typing import Optional, Dict, List
 import threading
+import time
 
 import pymysql
 from dbutils.pooled_db import PooledDB
@@ -55,6 +56,28 @@ class MySQLConnectionPool:
                 mapping[unique_id] = {"node": node_name, "database": db_name, "description": db_description}
         return mapping
 
+    def _connection_options(self, node):
+        return dict(
+            host=node['host'],
+            port=node['port'],
+            user=node['username'],
+            password=node['password'],
+            connect_timeout=int(node.get(
+                "connect_timeout",
+                config.get("mysql.connect_timeout", 10),
+            )),
+            read_timeout=int(node.get(
+                "read_timeout",
+                config.get("mysql.read_timeout", 60),
+            )),
+            write_timeout=int(node.get(
+                "write_timeout",
+                config.get("mysql.write_timeout", 60),
+            )),
+            charset=node.get('charset', 'utf8mb4'),
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+
     def _init_pools(self):
         """初始化所有节点的连接池"""
         for node in self.nodes_config:
@@ -82,24 +105,7 @@ class MySQLConnectionPool:
                     maxusage=int(node.get('max_usage', 0)),
                     setsession=[],
                     ping=1,
-                    host=node['host'],
-                    port=node['port'],
-                    user=node['username'],
-                    password=node['password'],
-                    connect_timeout=int(node.get(
-                        "connect_timeout",
-                        config.get("mysql.connect_timeout", 10),
-                    )),
-                    read_timeout=int(node.get(
-                        "read_timeout",
-                        config.get("mysql.read_timeout", 60),
-                    )),
-                    write_timeout=int(node.get(
-                        "write_timeout",
-                        config.get("mysql.write_timeout", 60),
-                    )),
-                    charset=node.get('charset', 'utf8mb4'),
-                    cursorclass=pymysql.cursors.DictCursor,
+                    **self._connection_options(node),
                 )
                 self._pools[node_name] = pool
                 self._pool_slots[node_name] = threading.BoundedSemaphore(max_connections)
@@ -198,6 +204,36 @@ class MySQLConnectionPool:
             raise ValueError(f"连接池不存在: {node['name']}")
 
         return pool
+
+    @contextmanager
+    def get_stream_connection(self, database_id, cancelled=None):
+        """Use a disposable socket under the same node connection budget."""
+        node = self.get_node_by_database(database_id)
+        if node is None:
+            raise ValueError("Unknown MySQL database")
+        slot = self._pool_slots.get(node["name"])
+        if slot is None:
+            raise ValueError("MySQL pool unavailable")
+        deadline = time.monotonic() + self._pool_acquire_timeouts[node["name"]]
+        while True:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("MySQL export cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("MySQL pool acquisition timed out")
+            if slot.acquire(timeout=min(remaining, 0.1) if cancelled is not None else remaining):
+                break
+        try:
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("MySQL export cancelled")
+            conn = pymysql.connect(**self._connection_options(node))
+            try:
+                yield conn
+            finally:
+                if conn.open:
+                    conn.close()
+        finally:
+            slot.release()
 
     @contextmanager
     def get_connection(self, unique_id: str):
