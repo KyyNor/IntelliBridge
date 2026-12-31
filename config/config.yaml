@@ -55,6 +55,10 @@ agent_browser:
 
 # MySQL 连接配置
 mysql:
+  export:
+    # REST export is disabled until IB_MYSQL_EXPORT_TOKEN and this allowlist are set.
+    databases: []
+    timeout: 3600
   pool_acquire_timeout: 30
   connect_timeout: 10
   read_timeout: 60

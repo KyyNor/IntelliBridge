@@ -4,11 +4,13 @@ FROM python:3.12-slim
 ARG PYTHON_PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 ARG NODE_VERSION=24.1.0
+ARG NODE_DIST_ARCH=linux-x64
+ARG OFFLINE_ONLY=0
 
 WORKDIR /app
 
 # 复制预解压的 Node.js 目录（从 docker/build/）
-COPY docker/build/node-v${NODE_VERSION}-linux-x64/ /usr/local/
+COPY docker/build/node-v${NODE_VERSION}-${NODE_DIST_ARCH}/ /usr/local/
 
 # 验证 Node.js 版本
 RUN node --version && npm --version
@@ -16,8 +18,17 @@ RUN node --version && npm --version
 # 设置 npm 镜像源
 RUN npm config set registry ${NPM_REGISTRY}
 
-# 安装 agent-browser
-RUN npm install -g agent-browser && \
+# 安装 agent-browser。离线构建使用联网阶段准备好的 npm 缓存。
+RUN --mount=type=bind,target=/context \
+    if [ -d /context/docker/build/npm-cache ]; then \
+      cp -a /context/docker/build/npm-cache /tmp/ib-npm-cache && \
+      npm install -g --offline --no-audit --no-fund --cache /tmp/ib-npm-cache agent-browser && \
+      rm -rf /tmp/ib-npm-cache; \
+    elif [ "${OFFLINE_ONLY}" = 1 ]; then \
+      echo "Missing docker/build/npm-cache" >&2; exit 1; \
+    else \
+      npm install -g agent-browser; \
+    fi && \
     agent-browser --version
 
 # 复制 requirements
@@ -25,11 +36,12 @@ COPY requirements.txt .
 
 # ========== 离线安装模式 ==========
 
-# 检查是否存在离线包目录，如果存在则使用离线安装
-RUN if [ -d "docker/build/python-packages" ]; then \
-      echo "使用离线包安装 Python 依赖..."; \
-      ls docker/build/python-packages/ | wc -l && \
-      pip install --no-cache-dir --no-index --find-links=docker/build/python-packages/ -r requirements.txt; \
+RUN --mount=type=bind,target=/context \
+    if [ -d /context/docker/build/python-packages ]; then \
+      pip install --no-cache-dir --no-index --only-binary=:all: \
+        --find-links=/context/docker/build/python-packages -r requirements.txt; \
+    elif [ "${OFFLINE_ONLY}" = 1 ]; then \
+      echo "Missing docker/build/python-packages" >&2; exit 1; \
     else \
       echo "使用在线镜像源安装 Python 依赖..."; \
       pip install --no-cache-dir -i ${PYTHON_PIP_INDEX_URL} -r requirements.txt; \

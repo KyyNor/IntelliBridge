@@ -58,8 +58,9 @@ rm -rf ${PACKAGES_DIR}/*
 echo -e "${GREEN}开始下载 Python 离线包...${NC}"
 echo -e "${YELLOW}使用 Docker 容器下载（确保与目标环境兼容）${NC}"
 
-docker run --rm -v $(pwd)/${PACKAGES_DIR}:/packages -v ${PROJECT_ROOT}:/app ${DOCKER_IMAGE} \
-  bash -c "pip download -r /app/requirements.txt -d /packages -i ${PIP_INDEX_URL}"
+docker run --rm -v "${PWD}/${PACKAGES_DIR}:/packages" \
+  -v "${REQUIREMENTS_FILE}:/build-requirements.txt:ro" "${DOCKER_IMAGE}" \
+  pip wheel -r /build-requirements.txt -w /packages -i "${PIP_INDEX_URL}"
 
 if [ $? -eq 0 ]; then
     # 统计信息

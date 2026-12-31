@@ -67,7 +67,7 @@ typing-inspection==0.4.2
 urllib3==2.6.3
 uuid-utils==0.14.1
 xxhash==3.6.0
-zstandard==0.25.0
+zstandard==0.25.0 # MySQL REST streaming TSV export
 playwright==1.49.0 # datafactory_scripts 使用
 paramiko==3.4.0 # datafactory_scripts 使用
 pandas==2.3.2

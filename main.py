@@ -9,6 +9,7 @@ import uvicorn
 from tools.hive_query import hive_mcp, router as hive_router
 from tools.agent_browser import agent_browser_mcp,router as agent_browser_router
 from tools.mysql_query import mysql_mcp,router as mysql_router
+from tools.mysql_export import DATA_PATH as MYSQL_EXPORT_DATA_PATH
 from tools.load_export import load_job_manager, router as load_router
 from tools.fine_report_tools import fr_mcp, fr_router
 from tools.memory import memory_mcp
@@ -156,7 +157,10 @@ combined_app.add_middleware(
 combined_app.add_middleware(
     RequestTimeoutMiddleware,
     timeout_seconds=float(config.get("server.request_timeout", 300.0)),
-    path_timeouts=marimo_timeout_overrides,
+    path_timeouts={
+        **marimo_timeout_overrides,
+        MYSQL_EXPORT_DATA_PATH: float(config.get("mysql.export.timeout", 3600)),
+    },
 )
 
 async def main():

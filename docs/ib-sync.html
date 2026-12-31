@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ib-sync MySQL 单表同步</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { max-width: 58rem; margin: 3rem auto; padding: 0 1.25rem; font: 16px/1.75 system-ui, sans-serif; }
+    h1, h2, h3 { line-height: 1.3; }
+    h2 { margin-top: 2.4rem; border-bottom: 1px solid #8885; padding-bottom: .4rem; }
+    pre { overflow: auto; padding: 1rem; border-radius: .5rem; background: #8882; line-height: 1.5; }
+    code { font-family: ui-monospace, monospace; }
+    th, td { text-align: left; vertical-align: top; padding: .5rem .75rem; border-bottom: 1px solid #8885; }
+    table { border-collapse: collapse; width: 100%; }
+    aside { border-inline-start: .25rem solid #be7c22; padding: .3rem 1rem; background: #be7c221c; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>ib-sync MySQL 单表同步</h1>
+  <p>在能访问目标 MySQL 和 IntelliBridge 的机器上执行。每次提交把一张源表的结构和所选数据同步到固定测试实例。同一个配置目录最多同时执行两条任务，同一真实目标库表按队列顺序执行。</p>
+  <nav aria-label="目录">
+    <a href="#quick">使用</a> · <a href="#setup">权限与配置</a> ·
+    <a href="#rest">REST 与协议</a> · <a href="#build">构建与验证</a>
+  </nav>
+
+  <h2 id="quick">使用</h2>
+  <pre><code>ib-sync init
+ib-sync nodeA_core.customer
+ib-sync nodeA_core.customer --where "dt = '2026-12-30'"
+ib-sync nodeA_core.customer --where "dt = '2026-12-30'" --append
+ib-sync list</code></pre>
+  <p>初始化会询问 IB 地址、Bearer 令牌以及目标 MySQL 的地址、用户和密码。令牌和密码输入时隐藏。配置位于 <code>~/.ib-sync/config.toml</code>，目录权限为 <code>0700</code>，配置和数据库文件为 <code>0600</code>。初始化支持 TCP 与 Unix socket，TCP 默认验证目标 MySQL 的 TLS 证书。</p>
+  <p>提交成功时命令立即输出绝对日志路径。后台进程脱离终端运行，队列清空后退出。<code>list</code> 显示任务 ID、表、模式、状态、排队与起止时间和日志路径。源库真实名称由建库 DDL 提供，例如 <code>nodeA_core.customer</code> 可映射到 <code>core.customer</code>。</p>
+  <table>
+    <thead><tr><th>目标结构</th><th>overwrite</th><th>append</th></tr></thead>
+    <tbody>
+      <tr><td>缺库或缺表</td><td colspan="2">按源 DDL 创建缺失对象并加载数据</td></tr>
+      <tr><td>结构一致</td><td>清空整表，再加载本次数据</td><td>删除 WHERE 命中的旧行，再加载本次数据</td></tr>
+      <tr><td>结构不一致</td><td colspan="2">删除并重建整表，再加载本次数据</td></tr>
+    </tbody>
+  </table>
+  <aside><strong>覆盖带 WHERE 时也会清空整表。</strong> 追加遇到结构变化也会丢弃条件外数据。合法零行仍执行对应清理操作。追加要求非空 WHERE。</aside>
+  <p>结构一致的 InnoDB 表如果存在自引用 <code>ON DELETE CASCADE</code> 或 <code>ON DELETE SET NULL</code>，追加会在删除前拒绝，因为外键动作可能改动条件外的子行。</p>
+  <p>写入前会验证流结束边界、成功尾部、压缩文件摘要、Zstd 完整性、TSV 行数及列映射。结构一致且为 InnoDB 时，追加在同一个事务内删除和加载，导入行数不符或出现告警就回滚。日志记录执行步骤和失败原因。TRUNCATE、DROP 或非事务引擎的 DELETE 执行后发生失败时，按日志确认执行到哪一步，再重新提交同步。下次启动后台执行器会标记异常中断的运行任务并清理遗留临时文件。</p>
+
+  <h2 id="setup">权限与配置</h2>
+  <p>IB 进程从环境变量 <code>IB_MYSQL_EXPORT_TOKEN</code> 读取令牌，在 <code>config/config.yaml</code> 单独允许导出的数据库标识。设置强随机令牌并通过 HTTPS 转发。为源节点使用只读 MySQL 账号，授予允许导出的表 <code>SELECT</code> 权限。数据导出在只读事务中执行。</p>
+  <pre><code>mysql:
+  export:
+    databases: [nodeA_core]
+    timeout: 3600</code></pre>
+  <p>目标账号需要读库表定义、建库、建表、删除或清空表、删除匹配行及插入数据的对应权限，目标 MySQL 要求 <code>local_infile=ON</code>。CLI 只向 LOAD DATA 注册本次已验证文件的解压 Reader。两端会话采用 UTC 和 UTF-8。同步期间源结构保持稳定，WHERE 在两端应当具有一致含义。</p>
+  <p>当前支持可解析的 MySQL InnoDB、MyISAM 和 MEMORY 基础表。遇到特殊存储选项时任务会在写入前停止。目标的约束和触发器按 MySQL 规则执行。</p>
+  <p>反向代理应关闭响应缓冲、缓存和中途响应重写。Nginx 对数据路由可设置 <code>proxy_buffering off</code>，并将 <code>proxy_read_timeout</code> 设置为能覆盖最大预期数据间隔。IB 的 <code>mysql.export.timeout</code> 是此流的整体秒数上限，MySQL 节点的 <code>read_timeout</code> 仍限制单次 socket 读取。CLI 下载上限为两小时。</p>
+
+  <h2 id="rest">REST 与协议</h2>
+  <p>两个接口均为 POST，请求使用 JSON，并携带 <code>Authorization: Bearer …</code>。</p>
+  <h3><code>/api/mysql/export/schema</code></h3>
+  <pre><code>{"database_id":"nodeA_core","type":"create_database"}
+{"database_id":"nodeA_core","type":"create_table","table":"customer"}</code></pre>
+  <p>分别返回 <code>{"ddl":"CREATE DATABASE …"}</code> 或 <code>{"ddl":"CREATE TABLE …"}</code>，从 MySQL 实时读取。</p>
+  <h3><code>/api/mysql/export/data</code></h3>
+  <pre><code>{"database_id":"nodeA_core","table":"customer","where":"dt = '2026-12-30'"}</code></pre>
+  <p>省略 <code>where</code> 时读取全表。条件支持本表未限定列名、字符串、数值、NULL、布尔值、比较运算、AND、OR、NOT、IN、BETWEEN、LIKE 和 IS。字段按表定义顺序读取，包含不可见普通列并跳过生成列。单次导出最多成功返回 500 万行。</p>
+  <p>成功响应使用 <code>multipart/mixed</code>。第一部分是 <code>application/zstd</code>，包含一个 Zstd 帧。内层为无表头 UTF-8 TSV，TAB 分列、LF 分行。示例中的 <code>⇥</code> 表示 TAB。第一列是空值，第二列是空串，第三列是字面量反斜杠 N，第五列是 HEX 编码二进制，最后一列是高精度 DECIMAL。生成列不占字段。</p>
+  <pre><code>\N⇥⇥\\N⇥中文\n下一行\t\r\0⇥00FF⇥12345678901234567890.000000000001</code></pre>
+  <p>第二部分是 <code>application/json</code>。<code>sha256</code> 指第一部分的压缩字节，<code>columns</code> 提供显式导入映射，<code>where</code> 是已校验的条件树，全表时为 <code>null</code>。以下示例展示完整尾部结构，摘要以省略号代示。</p>
+  <pre><code>--boundary
+Content-Type: application/json
+
+{"ok":true,"rows":1,"sha256":"…","columns":[{"name":"id","hex":false}],"where":{"op":"=","args":[{"op":"column","value":"id"},{"op":"number","value":"1"}]}}
+--boundary--</code></pre>
+  <p>HTTP 头与 multipart 分隔行使用 CRLF。超过行数上限时尾部为 <code>{"ok":false,"code":"ROW_LIMIT_EXCEEDED"}</code>。流开始前的错误由 HTTP 状态码和 JSON 返回。流中异常可以直接中断，必须收到完整结束边界和成功尾部才能导入。</p>
+
+  <h2 id="build">构建与验证</h2>
+  <p>在 <code>cli/ib-sync</code> 内使用 Go 1.26.11 或更新版本构建。SQLite 依赖为纯 Go。可交付 Linux 与 macOS 对应架构的单文件。</p>
+  <pre><code>cd cli/ib-sync
+go mod download
+CGO_ENABLED=0 go build -trimpath -o ib-sync .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ib-sync-linux-amd64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o ib-sync-linux-arm64 .</code></pre>
+  <p>离线构建 CLI 时，先在联网机填充 Go 模块缓存，再携带模块缓存和对应 Go 工具链，设置 <code>GOPROXY=off</code> 构建。IB 在线与离线镜像共用 <code>requirements.txt</code> 中的 PyMySQL、SQLGlot 和 Zstd。</p>
+  <p>联网阶段用 <code>docker/download-wheels.sh</code> 生成目标架构的 Python 3.12 wheel。准备对应架构的 <code>python:3.12-slim</code> 基础镜像和解压的 Node.js 目录。在目标平台的 Node.js 环境里执行下方 npm 命令预热缓存，使用同一个 npm registry 准备和构建。把缓存、wheel、Node.js、基础镜像及源码带入离线环境。</p>
+  <pre><code>DOCKER_IMAGE=python:3.12-slim bash docker/download-wheels.sh
+npm install --prefix /tmp/ib-agent-prep --cache "$PWD/docker/build/npm-cache" --no-audit --no-fund agent-browser
+docker build --network=none --build-arg OFFLINE_ONLY=1 \
+  -f docker/Dockerfile.offline -t intellibridge:offline .</code></pre>
+  <p>默认使用 <code>docker/build/node-v24.1.0-linux-x64</code>。ARM64 构建使用 <code>--build-arg NODE_DIST_ARCH=linux-arm64</code>，其他 Node.js 版本可通过 <code>NODE_VERSION</code> 指定。</p>
+  <p>以下测试会初始化两套私有 MySQL 8.4 实例并输出日志目录。需要 <code>mysqld</code>、<code>lsof</code>、IB 的 Python 依赖和已编译的 CLI。<code>--large</code> 额外执行 500 万行及超一行测试。有本地 OpenSSH 工具且允许当前用户启动临时监听进程时，可加 <code>--ssh</code> 验证实际 SSH 会话退出。</p>
+  <pre><code>python tests/mysql_sync_e2e.py --cli cli/ib-sync/ib-sync --large</code></pre>
+</main>
+</body>
+</html>

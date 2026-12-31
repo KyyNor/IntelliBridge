@@ -15,12 +15,15 @@ from utils.decorators import log_function_info
 from utils.sql_utils import remove_comments, check_sql_type, enforce_limit
 
 from fastmcp import FastMCP
+from tools.mysql_export import export_schema, export_data
 
 mysql_mcp = FastMCP("IntelliBridge Mysql")
 
 
 # 创建路由
 router = APIRouter(prefix="/api/mysql", tags=["MySQL"])
+router.add_api_route("/export/schema", export_schema, methods=["POST"])
+router.add_api_route("/export/data", export_data, methods=["POST"])
 
 # 请求模型
 class SearchTablesRequest(BaseModel):
