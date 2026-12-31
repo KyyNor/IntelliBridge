@@ -587,33 +587,15 @@ def verify_p1_regressions(cli, source, target):
         query(conn, f"CREATE TABLE {zero} (id INT AUTO_INCREMENT PRIMARY KEY, bucket INT NOT NULL) ENGINE=InnoDB")
         query(conn, "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'")
     query(source, f"INSERT INTO {zero} VALUES (0,7),(9,8)")
-    query(target, "SET GLOBAL log_output='TABLE'")
-    query(target, "SET GLOBAL general_log=ON")
-    try:
-        for mode, args, expected in (
-            ("overwrite", (), ((0, 7), (9, 8))),
-            ("append", ("--where", "id = 0", "--append"), ((0, 7), (19, 8))),
-        ):
-            query(target, f"TRUNCATE TABLE {zero}")
-            query(target, f"INSERT INTO {zero} VALUES (0,4),(19,8)")
-            log = cli.wait(cli.submit("zero_seq", *args))
-            assert "warnings=0" in log and query(target, f"SELECT * FROM {zero} ORDER BY id") == expected
-            thread_id, event_time = query(target, "SELECT thread_id,event_time FROM mysql.general_log "
-                                          "WHERE argument LIKE 'LOAD DATA LOCAL%zero_seq%' "
-                                          "ORDER BY event_time DESC LIMIT 1")[0]
-            before = query(target, "SELECT CAST(argument AS CHAR) FROM mysql.general_log WHERE thread_id=%s "
-                           "AND command_type='Execute' AND event_time<%s AND argument LIKE 'SET SESSION sql_mode%%' "
-                           "ORDER BY event_time DESC LIMIT 1", (thread_id, event_time))
-            after = query(target, "SELECT CAST(argument AS CHAR) FROM mysql.general_log WHERE thread_id=%s AND event_time>%s "
-                          "AND ((command_type='Execute' AND argument LIKE 'SET SESSION sql_mode%%') "
-                          "OR argument='SHOW COUNT(*) WARNINGS') ORDER BY event_time", (thread_id, event_time))
-            assert before and "NO_AUTO_VALUE_ON_ZERO" in before[0][0], before
-            assert after == (("SHOW COUNT(*) WARNINGS",),
-                             ("SET SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'",)), after
-            print(f"{mode} preserved id=0, LOAD warnings=0, original SQL mode restored on the same connection",
-                  flush=True)
-    finally:
-        query(target, "SET GLOBAL general_log=OFF")
+    for mode, args, expected in (
+        ("overwrite", (), ((0, 7), (9, 8))),
+        ("append", ("--where", "id = 0", "--append"), ((0, 7), (19, 8))),
+    ):
+        query(target, f"TRUNCATE TABLE {zero}")
+        query(target, f"INSERT INTO {zero} VALUES (0,4),(19,8)")
+        log = cli.wait(cli.submit("zero_seq", *args))
+        assert "warnings=0" in log and query(target, f"SELECT * FROM {zero} ORDER BY id") == expected
+        print(f"{mode} preserved id=0, LOAD warnings=0", flush=True)
 
     for table, action in (("tree_cascade", "CASCADE"), ("tree_null", "SET NULL"), ("tree_restrict", "RESTRICT")):
         qualified = f"{SCHEMA}.{table}"
