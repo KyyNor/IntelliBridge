@@ -193,12 +193,12 @@ def setup(source):
 
 
 def job_state(home, task_id):
-    with closing(sqlite3.connect(home / ".ib-sync" / "queue.sqlite")) as conn:
+    with closing(sqlite3.connect(home / ".config" / "ib-sync" / "queue.sqlite")) as conn:
         return conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
 
 
 def worker_pids(home):
-    lock = home / ".ib-sync" / "worker.lock"
+    lock = home / ".config" / "ib-sync" / "worker.lock"
     if not lock.exists():
         return []
     output = subprocess.run(["lsof", "-t", str(lock)], capture_output=True, text=True)
@@ -209,7 +209,7 @@ class CLI:
     def __init__(self, cli, home, url, target):
         self.home = home
         self.cli = cli
-        self.directory = home / ".ib-sync"
+        self.directory = home / ".config" / "ib-sync"
         self.directory.mkdir(parents=True, mode=0o700)
         self.configure(url, target)
 
@@ -339,7 +339,7 @@ def verify_init(cli, home):
     finally:
         os.close(slave)
         os.close(master)
-    directory = home / ".ib-sync"
+    directory = home / ".config" / "ib-sync"
     config = directory / "config.toml"
     settings = tomllib.loads(config.read_text())
     assert directory.stat().st_mode & 0o777 == 0o700 and config.stat().st_mode & 0o777 == 0o600
